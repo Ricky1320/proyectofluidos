@@ -1,0 +1,243 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <DHT.h>
+
+// ==================================================
+// PROYECTO SUNCORE
+// ESP32 + OLED + DHT11 + 2 DS18B20
+// ==================================================
+
+// -------------------------
+// Pines OLED I2C
+// -------------------------
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define OLED_ADDRESS 0x3C
+
+// -------------------------
+// Pines sensores
+// -------------------------
+#define DHT_PIN 27
+#define DHT_TYPE DHT11                                                                 
+
+#define DS18B20_BAT1_PIN 25
+#define DS18B20_BAT2_PIN 26
+
+// -------------------------
+// Objetos
+// -------------------------
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+OneWire oneWireBat1(DS18B20_BAT1_PIN);
+OneWire oneWireBat2(DS18B20_BAT2_PIN);
+
+DallasTemperature sensorBat1(&oneWireBat1);
+DallasTemperature sensorBat2(&oneWireBat2);
+
+// -------------------------
+// Variables
+// -------------------------
+float tempAmbiente = 0.0;
+float tempBat1 = 0.0;
+float tempBat2 = 0.0;
+
+bool errorAmbiente = false;
+bool errorBat1 = false;
+bool errorBat2 = false;
+
+unsigned long tiempoAnterior = 0;
+const unsigned long intervaloLectura = 2000; // 2 segundos
+
+// ==================================================
+// Verificación DS18B20
+// ==================================================
+bool lecturaDS18B20Valida(float temp) {
+  if (temp == DEVICE_DISCONNECTED_C) {
+    return false;
+  }
+
+  if (temp < -55 || temp > 125) {
+    return false;
+  }
+
+  return true;
+}
+
+// ==================================================
+// Pantalla de inicio
+// ==================================================
+void pantallaInicio() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(18, 8);
+  display.println("SUNCORE");
+
+  display.setTextSize(1);
+  display.setCursor(10, 35);
+  display.println("Sistema de monitoreo");
+
+  display.setCursor(16, 49);
+  display.println("Baterias termicas");
+
+  display.display();
+  delay(2500);
+}
+
+// ==================================================
+// Mostrar datos en OLED
+// ==================================================
+void mostrarOLED() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // Título
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("SUNCORE - TEMPERATURA");
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  // Ambiente
+  display.setCursor(0, 16);
+  display.print("Ambiente: ");
+  if (errorAmbiente) {
+    display.println("ERROR");
+  } else {
+    display.print(tempAmbiente, 1);
+    display.println(" C");
+  }
+
+  // Batería 1
+  display.setCursor(0, 30);
+  display.print("Bateria 1: ");
+  if (errorBat1) {
+    display.println("ERROR");
+  } else {
+    display.print(tempBat1, 1);
+    display.println(" C");
+  }
+
+  // Batería 2
+  display.setCursor(0, 44);
+  display.print("Bateria 2: ");
+  if (errorBat2) {
+    display.println("ERROR");
+  } else {
+    display.print(tempBat2, 1);
+    display.println(" C");
+  }
+
+  // Estado inferior
+  display.setCursor(0, 56);
+  if (errorAmbiente || errorBat1 || errorBat2) {
+    display.print("Revisar sensores");
+  } else {
+    display.print("Actualizacion: 2 s");
+  }
+
+  display.display();
+}
+
+// ==================================================
+// Mostrar datos por Monitor Serial
+// ==================================================
+void mostrarSerial() {
+  Serial.println("==================================");
+  Serial.println("SUNCORE - LECTURAS");
+
+  Serial.print("Temperatura ambiente: ");
+  if (errorAmbiente) {
+    Serial.println("ERROR");
+  } else {
+    Serial.print(tempAmbiente, 1);
+    Serial.println(" C");
+  }
+
+  Serial.print("Temperatura bateria 1: ");
+  if (errorBat1) {
+    Serial.println("ERROR");
+  } else {
+    Serial.print(tempBat1, 1);
+    Serial.println(" C");
+  }
+
+  Serial.print("Temperatura bateria 2: ");
+  if (errorBat2) {
+    Serial.println("ERROR");
+  } else {
+    Serial.print(tempBat2, 1);
+    Serial.println(" C");
+  }
+
+  Serial.println("==================================");
+  Serial.println();
+}
+
+// ==================================================
+// SETUP
+// ==================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Iniciar I2C
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  // Iniciar OLED
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS)) {
+    Serial.println("ERROR: No se detecta pantalla OLED.");
+    Serial.println("Prueba cambiar OLED_ADDRESS de 0x3C a 0x3D.");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  pantallaInicio();
+
+  // Iniciar sensores
+  dht.begin();
+  sensorBat1.begin();
+  sensorBat2.begin();
+
+  Serial.println("Sistema SUNCORE iniciado.");
+  Serial.println("ESP32 + OLED + DHT11 + 2 DS18B20");
+}
+
+// ==================================================
+// LOOP
+// ==================================================
+void loop() {
+  unsigned long tiempoActual = millis();
+
+  if (tiempoActual - tiempoAnterior >= intervaloLectura) {
+    tiempoAnterior = tiempoActual;
+
+    // Leer DHT11 - ambiente
+    tempAmbiente = dht.readTemperature();
+    errorAmbiente = isnan(tempAmbiente);
+
+    // Leer DS18B20 - batería 1
+    sensorBat1.requestTemperatures();
+    tempBat1 = sensorBat1.getTempCByIndex(0);
+    errorBat1 = !lecturaDS18B20Valida(tempBat1);
+
+    // Leer DS18B20 - batería 2
+    sensorBat2.requestTemperatures();
+    tempBat2 = sensorBat2.getTempCByIndex(0);
+    errorBat2 = !lecturaDS18B20Valida(tempBat2);
+
+    // Mostrar datos
+    mostrarOLED();
+    mostrarSerial();
+  }
+}
