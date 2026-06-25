@@ -1,0 +1,1342 @@
+import csv
+import math
+import queue
+import threading
+import time
+from datetime import datetime
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+import matplotlib
+
+matplotlib.use("TkAgg")
+
+import numpy as np
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+
+import serial
+import serial.tools.list_ports
+
+
+# ==========================================================
+# DATOS FIJOS DEL INFORME SUNCORE
+# ==========================================================
+
+APP_TITLE = "SUNCORE Analytics"
+APP_SUBTITLE = "Batería térmica de arena con lectura automática desde ESP32"
+
+MASS_KG = 0.600
+SPECIFIC_HEAT_J_KG_C = 830.0
+
+T0_C = 70.0
+TAMB_REF_C = 17.0
+
+LARGO_CM = 12.0
+ANCHO_CM = 8.0
+ALTO_CM = 6.0
+ESPESOR_MADERA_CM = 0.9
+ESPESOR_PLASTOFORM_CM = 1.0
+
+VOLUMEN_INTERNO_CM3 = 576.0
+VOLUMEN_ARENA_CM3 = 400.0
+ALTURA_ARENA_CM = 4.17
+ESPACIO_AIRE_CM = 1.83
+
+VOLTAJE_EXPERIMENTAL_REF = 0.200
+BAUDRATE_DEFAULT = "115200"
+
+
+COLORS = {
+    "bg": "#0B1020",
+    "panel": "#11182D",
+    "panel2": "#151E36",
+    "panel3": "#1B2540",
+    "text": "#F5F7FB",
+    "muted": "#9AA6B8",
+    "blue": "#4F8CFF",
+    "cyan": "#21D4FD",
+    "green": "#2DE38A",
+    "yellow": "#FFD166",
+    "red": "#FF5C7A",
+    "purple": "#9B5CFF",
+    "orange": "#FF9F43",
+}
+
+
+# ==========================================================
+# FUNCIONES AUXILIARES
+# ==========================================================
+
+def safe_float(value, default):
+    try:
+        return float(str(value).strip().replace(",", "."))
+    except Exception:
+        return default
+
+
+def list_serial_ports():
+    return [p.device for p in serial.tools.list_ports.comports()]
+
+
+def parse_data_line(raw_line):
+    """
+    Lee únicamente la línea limpia enviada por el ESP32:
+
+    DATA,23.7,22.7,22.4
+
+    Orden:
+    DATA,temperatura_ambiente,bateria_1,bateria_2
+    """
+
+    line = raw_line.strip()
+
+    if not line.startswith("DATA,"):
+        return None
+
+    if "ERROR" in line.upper():
+        return None
+
+    parts = line.split(",")
+
+    if len(parts) != 4:
+        return None
+
+    try:
+        tamb = float(parts[1])
+        t_bat1 = float(parts[2])
+        t_bat2 = float(parts[3])
+
+        return tamb, t_bat1, t_bat2
+
+    except ValueError:
+        return None
+
+
+def fit_newton(time_min, temperature, ambient):
+    """
+    Ley de enfriamiento de Newton:
+
+    ln((T - Tamb) / (T0 - Tamb)) = -k t
+
+    k queda en min^-1.
+    """
+
+    if len(time_min) < 4:
+        return None
+
+    t = np.array(time_min, dtype=float)
+    temp = np.array(temperature, dtype=float)
+    tamb = np.array(ambient, dtype=float)
+
+    tamb_mean = float(np.mean(tamb))
+    t0 = float(temp[0])
+
+    denominator = t0 - tamb_mean
+
+    if denominator <= 0:
+        return None
+
+    ratio = (temp - tamb_mean) / denominator
+    mask = np.isfinite(ratio) & (ratio > 0)
+
+    if np.sum(mask) < 4:
+        return None
+
+    x = t[mask]
+    y = np.log(ratio[mask])
+
+    slope, intercept = np.polyfit(x, y, 1)
+
+    k = -slope
+    model = tamb_mean + denominator * np.exp(-k * t)
+
+    residual = temp - model
+    rmse = float(math.sqrt(np.mean(residual ** 2)))
+
+    ss_res = float(np.sum(residual ** 2))
+    ss_tot = float(np.sum((temp - np.mean(temp)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+    half_life = math.log(2) / k if k > 0 else float("nan")
+
+    return {
+        "k": float(k),
+        "r2": float(r2),
+        "rmse": rmse,
+        "model": model,
+        "tamb": tamb_mean,
+        "t0": t0,
+        "half_life": float(half_life),
+        "slope": float(slope),
+        "intercept": float(intercept),
+    }
+
+
+def calculate_loss_power(time_min, q_j):
+    if len(time_min) < 2:
+        return np.zeros(len(time_min))
+
+    t_s = np.array(time_min, dtype=float) * 60.0
+    q = np.array(q_j, dtype=float)
+
+    if np.any(np.diff(t_s) <= 0):
+        return np.zeros(len(time_min))
+
+    power = -np.gradient(q, t_s)
+    return np.maximum(power, 0.0)
+
+
+# ==========================================================
+# TARJETAS KPI
+# ==========================================================
+
+class KPI(ctk.CTkFrame):
+    def __init__(self, master, title, accent):
+        super().__init__(master, corner_radius=18, fg_color=COLORS["panel2"])
+
+        self.grid_columnconfigure(0, weight=1)
+
+        self.bar = ctk.CTkFrame(self, height=4, fg_color=accent, corner_radius=8)
+        self.bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+
+        self.title_label = ctk.CTkLabel(
+            self,
+            text=title,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=COLORS["muted"],
+            anchor="w",
+        )
+        self.title_label.grid(row=1, column=0, sticky="ew", padx=14)
+
+        self.value_label = ctk.CTkLabel(
+            self,
+            text="—",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            text_color=COLORS["text"],
+            anchor="w",
+        )
+        self.value_label.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 0))
+
+        self.detail_label = ctk.CTkLabel(
+            self,
+            text="—",
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["muted"],
+            anchor="w",
+        )
+        self.detail_label.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
+
+    def update(self, value, detail):
+        self.value_label.configure(text=value)
+        self.detail_label.configure(text=detail)
+
+
+# ==========================================================
+# APP PRINCIPAL
+# ==========================================================
+
+class SuncoreApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.title(APP_TITLE)
+        self.geometry("1500x900")
+        self.minsize(1200, 760)
+        self.configure(fg_color=COLORS["bg"])
+
+        self.serial_conn = None
+        self.reader_running = False
+        self.data_queue = queue.Queue()
+
+        self.start_time = None
+
+        self.time_min = []
+        self.tamb = []
+        self.t_sin = []
+        self.t_ais = []
+        self.raw_lines = []
+
+        self.result = None
+
+        self.port_var = ctk.StringVar(value="")
+        self.baud_var = ctk.StringVar(value=BAUDRATE_DEFAULT)
+
+        self.mass_var = ctk.StringVar(value=str(MASS_KG))
+        self.c_var = ctk.StringVar(value=str(SPECIFIC_HEAT_J_KG_C))
+        self.t0_var = ctk.StringVar(value=str(T0_C))
+        self.tamb_ref_var = ctk.StringVar(value=str(TAMB_REF_C))
+
+        self.vref_var = ctk.StringVar(value=str(VOLTAJE_EXPERIMENTAL_REF))
+        self.current_var = ctk.StringVar(value="0.000")
+
+        self.chart_mode_var = ctk.StringVar(value="Temperatura")
+        self.status_var = ctk.StringVar(value="Estado: desconectado")
+        self.last_line_var = ctk.StringVar(value="Última línea serial: —")
+        self.last_data_var = ctk.StringVar(value="Último DATA válido: —")
+
+        self._build_ui()
+        self.refresh_ports()
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(300, self.process_queue)
+
+    # ======================================================
+    # UI
+    # ======================================================
+
+    def _build_ui(self):
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        self.sidebar = ctk.CTkScrollableFrame(
+            self,
+            width=340,
+            corner_radius=0,
+            fg_color="#080D1A",
+        )
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+
+        self.main = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
+        self.main.grid(row=0, column=1, sticky="nsew", padx=18, pady=18)
+
+        self.main.grid_columnconfigure(0, weight=1)
+        self.main.grid_rowconfigure(3, weight=1)
+
+        self._build_sidebar()
+        self._build_header()
+        self._build_kpis()
+        self._build_chart_area()
+
+    def _label(self, parent, text, size=12, color=COLORS["muted"], bold=False):
+        return ctk.CTkLabel(
+            parent,
+            text=text,
+            font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"),
+            text_color=color,
+            anchor="w",
+            justify="left",
+        )
+
+    def _section(self, parent, text):
+        self._label(parent, text.upper(), 12, COLORS["cyan"], True).pack(
+            anchor="w", padx=22, pady=(18, 8)
+        )
+
+    def _input(self, parent, label, variable):
+        self._label(parent, label, 12, COLORS["muted"]).pack(
+            anchor="w", padx=22, pady=(4, 2)
+        )
+
+        entry = ctk.CTkEntry(
+            parent,
+            textvariable=variable,
+            height=36,
+            corner_radius=12,
+            fg_color=COLORS["panel"],
+            border_color=COLORS["panel3"],
+        )
+        entry.pack(fill="x", padx=22, pady=(0, 6))
+        return entry
+
+    def _button(self, parent, text, command, color):
+        btn = ctk.CTkButton(
+            parent,
+            text=text,
+            command=command,
+            height=38,
+            corner_radius=14,
+            fg_color=color,
+            hover_color=color,
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        btn.pack(fill="x", padx=22, pady=5)
+        return btn
+
+    def _build_sidebar(self):
+        title_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        title_frame.pack(fill="x", padx=22, pady=(28, 8))
+
+        ctk.CTkLabel(
+            title_frame,
+            text="SUNCORE",
+            font=ctk.CTkFont(size=34, weight="bold"),
+            text_color=COLORS["text"],
+            anchor="w",
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            title_frame,
+            text="THERMAL ANALYTICS",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=COLORS["cyan"],
+            anchor="w",
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            title_frame,
+            text="Lectura automática desde ESP32 usando línea DATA.",
+            font=ctk.CTkFont(size=12),
+            text_color=COLORS["muted"],
+            wraplength=270,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        self._section(self.sidebar, "Conexión ESP32")
+
+        self._label(self.sidebar, "Puerto serial", 12, COLORS["muted"]).pack(
+            anchor="w", padx=22, pady=(4, 2)
+        )
+
+        self.port_menu = ctk.CTkOptionMenu(
+            self.sidebar,
+            variable=self.port_var,
+            values=["Sin puertos"],
+            height=36,
+            corner_radius=12,
+            fg_color=COLORS["panel"],
+            button_color=COLORS["panel3"],
+        )
+        self.port_menu.pack(fill="x", padx=22, pady=(0, 6))
+
+        self._input(self.sidebar, "Baudios", self.baud_var)
+
+        self._button(self.sidebar, "Actualizar puertos", self.refresh_ports, COLORS["purple"])
+
+        self.connect_button = self._button(
+            self.sidebar,
+            "Conectar ESP32",
+            self.toggle_connection,
+            COLORS["green"],
+        )
+
+        ctk.CTkLabel(
+            self.sidebar,
+            textvariable=self.status_var,
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["muted"],
+            wraplength=270,
+            justify="left",
+        ).pack(anchor="w", padx=22, pady=(6, 2))
+
+        ctk.CTkLabel(
+            self.sidebar,
+            textvariable=self.last_line_var,
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["muted"],
+            wraplength=270,
+            justify="left",
+        ).pack(anchor="w", padx=22, pady=(4, 2))
+
+        ctk.CTkLabel(
+            self.sidebar,
+            textvariable=self.last_data_var,
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["green"],
+            wraplength=270,
+            justify="left",
+        ).pack(anchor="w", padx=22, pady=(4, 8))
+
+        self._section(self.sidebar, "Datos físicos")
+
+        self._input(self.sidebar, "Masa de arena [kg]", self.mass_var)
+        self._input(self.sidebar, "Calor específico [J/(kg·°C)]", self.c_var)
+        self._input(self.sidebar, "Temperatura inicial T0 [°C]", self.t0_var)
+        self._input(self.sidebar, "Tamb referencia [°C]", self.tamb_ref_var)
+
+        self._section(self.sidebar, "Termoeléctrico")
+
+        self._input(self.sidebar, "Voltaje experimental ref. [V]", self.vref_var)
+        self._input(self.sidebar, "Corriente medida [A]", self.current_var)
+
+        self._section(self.sidebar, "Acciones")
+
+        self._button(self.sidebar, "Recalcular", self.recalculate, COLORS["blue"])
+        self._button(self.sidebar, "Limpiar datos", self.clear_data, COLORS["orange"])
+        self._button(self.sidebar, "Exportar CSV", self.export_csv, COLORS["panel3"])
+        self._button(self.sidebar, "Guardar gráfica PNG", self.save_chart, COLORS["panel3"])
+
+        info = (
+            "Python espera esta línea exacta:\n\n"
+            "DATA,23.7,22.7,22.4\n\n"
+            "Orden:\n"
+            "DATA,ambiente,bateria1,bateria2\n\n"
+            "Cierra el Monitor Serial de Arduino antes de conectar."
+        )
+
+        ctk.CTkLabel(
+            self.sidebar,
+            text=info,
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["muted"],
+            justify="left",
+            wraplength=270,
+        ).pack(anchor="w", padx=22, pady=24)
+
+    def _build_header(self):
+        header = ctk.CTkFrame(self.main, height=105, corner_radius=26, fg_color=COLORS["panel"])
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        header.grid_columnconfigure(0, weight=1)
+        header.grid_propagate(False)
+
+        ctk.CTkLabel(
+            header,
+            text=APP_TITLE,
+            font=ctk.CTkFont(size=32, weight="bold"),
+            text_color=COLORS["text"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=24, pady=(18, 0))
+
+        ctk.CTkLabel(
+            header,
+            text=APP_SUBTITLE,
+            font=ctk.CTkFont(size=14),
+            text_color=COLORS["muted"],
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=24, pady=(4, 16))
+
+    def _build_kpis(self):
+        kpi_frame = ctk.CTkFrame(self.main, fg_color="transparent")
+        kpi_frame.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        kpi_frame.grid_columnconfigure((0, 1, 2, 3, 4), weight=1)
+
+        self.kpis = {
+            "temps": KPI(kpi_frame, "Temperaturas", COLORS["cyan"]),
+            "energia": KPI(kpi_frame, "Energía almacenada", COLORS["green"]),
+            "voltaje": KPI(kpi_frame, "Voltaje estimado", COLORS["purple"]),
+            "k": KPI(kpi_frame, "Constante k", COLORS["yellow"]),
+            "retencion": KPI(kpi_frame, "Retención aislada", COLORS["orange"]),
+        }
+
+        self.kpis["temps"].grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.kpis["energia"].grid(row=0, column=1, sticky="nsew", padx=6)
+        self.kpis["voltaje"].grid(row=0, column=2, sticky="nsew", padx=6)
+        self.kpis["k"].grid(row=0, column=3, sticky="nsew", padx=6)
+        self.kpis["retencion"].grid(row=0, column=4, sticky="nsew", padx=(6, 0))
+
+    def _build_chart_area(self):
+        mode_frame = ctk.CTkFrame(self.main, corner_radius=22, fg_color=COLORS["panel"])
+        mode_frame.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        mode_frame.grid_columnconfigure(0, weight=1)
+
+        self.chart_selector = ctk.CTkSegmentedButton(
+            mode_frame,
+            values=["Temperatura", "Energía", "Voltaje", "Pérdida", "Newton"],
+            variable=self.chart_mode_var,
+            command=lambda _: self.update_chart(),
+        )
+        self.chart_selector.grid(row=0, column=0, sticky="ew", padx=18, pady=14)
+        self.chart_selector.set("Temperatura")
+
+        body = ctk.CTkFrame(self.main, fg_color="transparent")
+        body.grid(row=3, column=0, sticky="nsew")
+        body.grid_columnconfigure(0, weight=2)
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+
+        chart_panel = ctk.CTkFrame(body, corner_radius=26, fg_color=COLORS["panel"])
+        chart_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        chart_panel.grid_columnconfigure(0, weight=1)
+        chart_panel.grid_rowconfigure(0, weight=1)
+
+        self.figure = Figure(figsize=(9, 6), dpi=100)
+        self.figure.patch.set_facecolor(COLORS["panel"])
+        self.ax = self.figure.add_subplot(111)
+
+        self.canvas = FigureCanvasTkAgg(self.figure, master=chart_panel)
+        self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew", padx=18, pady=18)
+
+        report_panel = ctk.CTkFrame(body, corner_radius=26, fg_color=COLORS["panel"])
+        report_panel.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        report_panel.grid_columnconfigure(0, weight=1)
+        report_panel.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            report_panel,
+            text="Cálculos automáticos",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=COLORS["text"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 8))
+
+        self.report_box = ctk.CTkTextbox(
+            report_panel,
+            corner_radius=16,
+            fg_color=COLORS["panel2"],
+            text_color=COLORS["text"],
+            font=ctk.CTkFont(family="Consolas", size=12),
+        )
+        self.report_box.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+
+        self.write_initial_report()
+        self.update_chart()
+
+    # ======================================================
+    # SERIAL
+    # ======================================================
+
+    def refresh_ports(self):
+        ports = list_serial_ports()
+
+        if ports:
+            self.port_menu.configure(values=ports)
+
+            if self.port_var.get() not in ports:
+                self.port_var.set(ports[0])
+        else:
+            self.port_menu.configure(values=["Sin puertos"])
+            self.port_var.set("Sin puertos")
+
+    def toggle_connection(self):
+        if self.serial_conn and self.serial_conn.is_open:
+            self.disconnect_serial()
+        else:
+            self.connect_serial()
+
+    def get_connection_text(self):
+        if self.serial_conn and self.serial_conn.is_open:
+            return f"Estado: conectado a {self.serial_conn.port} @ {self.serial_conn.baudrate} baudios"
+
+        return "Estado: desconectado"
+
+    def connect_serial(self):
+        port = self.port_var.get()
+
+        if not port or port == "Sin puertos":
+            messagebox.showwarning("Puerto no seleccionado", "Selecciona el puerto del ESP32.")
+            return
+
+        baudrate = int(safe_float(self.baud_var.get(), 115200))
+
+        try:
+            self.serial_conn = serial.Serial(port, baudrate, timeout=1)
+
+            time.sleep(2)
+
+            try:
+                self.serial_conn.reset_input_buffer()
+                self.serial_conn.reset_output_buffer()
+            except Exception:
+                pass
+
+            self.reader_running = True
+
+            if self.start_time is None:
+                self.start_time = time.time()
+
+            thread = threading.Thread(target=self.serial_read_loop, daemon=True)
+            thread.start()
+
+            self.connect_button.configure(text="Desconectar ESP32", fg_color=COLORS["red"])
+            self.status_var.set(self.get_connection_text() + "\nEsperando línea DATA...")
+
+        except Exception as error:
+            messagebox.showerror(
+                "Error de conexión",
+                f"No se pudo abrir el puerto serial.\n\n"
+                f"Cierra el Monitor Serial de Arduino y vuelve a intentar.\n\n"
+                f"Detalle:\n{error}"
+            )
+
+    def disconnect_serial(self):
+        self.reader_running = False
+
+        try:
+            if self.serial_conn and self.serial_conn.is_open:
+                self.serial_conn.close()
+        except Exception:
+            pass
+
+        self.connect_button.configure(text="Conectar ESP32", fg_color=COLORS["green"])
+        self.status_var.set("Estado: desconectado")
+
+    def serial_read_loop(self):
+        while self.reader_running:
+            try:
+                raw = self.serial_conn.readline().decode("utf-8", errors="ignore").strip()
+
+                if raw:
+                    parsed = parse_data_line(raw)
+
+                    print("RAW:", repr(raw), "PARSED:", parsed)
+
+                    self.data_queue.put((raw, parsed))
+
+            except Exception as error:
+                print("Error leyendo serial:", error)
+
+    def process_queue(self):
+        while not self.data_queue.empty():
+            raw, parsed = self.data_queue.get()
+
+            self.raw_lines.append(raw)
+
+            if len(self.raw_lines) > 20:
+                self.raw_lines = self.raw_lines[-20:]
+
+            self.last_line_var.set(f"Última línea serial:\n{raw}")
+
+            if parsed is not None:
+                tamb, t_sin, t_ais = parsed
+
+                self.last_data_var.set(
+                    f"Último DATA válido:\nTamb={tamb:.2f} °C | B1={t_sin:.2f} °C | B2={t_ais:.2f} °C"
+                )
+
+                self.status_var.set(
+                    self.get_connection_text()
+                    + "\nDATA recibido correctamente."
+                )
+
+                self.add_measurement(tamb, t_sin, t_ais)
+
+            else:
+                if self.serial_conn and self.serial_conn.is_open:
+                    if raw.startswith("DATA,ERROR"):
+                        self.status_var.set(
+                            self.get_connection_text()
+                            + "\nDATA recibido, pero hay error en algún sensor."
+                        )
+                    else:
+                        self.status_var.set(
+                            self.get_connection_text()
+                            + "\nLeyendo serial; esperando DATA válido..."
+                        )
+
+        self.after(500, self.process_queue)
+
+    # ======================================================
+    # CÁLCULO
+    # ======================================================
+
+    def get_params(self):
+        mass = safe_float(self.mass_var.get(), MASS_KG)
+        c = safe_float(self.c_var.get(), SPECIFIC_HEAT_J_KG_C)
+        t0 = safe_float(self.t0_var.get(), T0_C)
+        tamb_ref = safe_float(self.tamb_ref_var.get(), TAMB_REF_C)
+        vref = safe_float(self.vref_var.get(), VOLTAJE_EXPERIMENTAL_REF)
+        current = safe_float(self.current_var.get(), 0.0)
+
+        if mass <= 0:
+            raise ValueError("La masa debe ser mayor que cero.")
+
+        if c <= 0:
+            raise ValueError("El calor específico debe ser mayor que cero.")
+
+        if t0 <= tamb_ref:
+            raise ValueError("T0 debe ser mayor que la temperatura ambiente de referencia.")
+
+        if vref < 0:
+            raise ValueError("El voltaje de referencia no puede ser negativo.")
+
+        if current < 0:
+            raise ValueError("La corriente no puede ser negativa.")
+
+        return {
+            "mass": mass,
+            "c": c,
+            "t0": t0,
+            "tamb_ref": tamb_ref,
+            "vref": vref,
+            "current": current,
+        }
+
+    def add_measurement(self, tamb, t_sin, t_ais):
+        if self.start_time is None:
+            self.start_time = time.time()
+
+        elapsed_min = (time.time() - self.start_time) / 60.0
+
+        self.time_min.append(elapsed_min)
+        self.tamb.append(tamb)
+        self.t_sin.append(t_sin)
+        self.t_ais.append(t_ais)
+
+        self.recalculate()
+
+    def recalculate(self):
+        if not self.time_min:
+            self.write_initial_report()
+            self.update_chart()
+            return
+
+        try:
+            params = self.get_params()
+            self.result = self.calculate_results(params)
+
+            self.update_kpis()
+            self.update_report()
+            self.update_chart()
+
+        except Exception as error:
+            messagebox.showerror("Error de cálculo", str(error))
+
+    def calculate_results(self, params):
+        t = np.array(self.time_min, dtype=float)
+        tamb = np.array(self.tamb, dtype=float)
+        t_sin = np.array(self.t_sin, dtype=float)
+        t_ais = np.array(self.t_ais, dtype=float)
+
+        mass = params["mass"]
+        c = params["c"]
+        t0 = params["t0"]
+        tamb_ref = params["tamb_ref"]
+        vref = params["vref"]
+        current = params["current"]
+
+        dt_sin = np.maximum(t_sin - tamb, 0.0)
+        dt_ais = np.maximum(t_ais - tamb, 0.0)
+
+        q_sin_j = mass * c * dt_sin
+        q_ais_j = mass * c * dt_ais
+
+        q_sin_wh = q_sin_j / 3600.0
+        q_ais_wh = q_ais_j / 3600.0
+
+        q0_j = mass * c * max(t0 - tamb_ref, 0.001)
+        q0_wh = q0_j / 3600.0
+
+        retention_sin = q_sin_j[-1] / q0_j * 100.0
+        retention_ais = q_ais_j[-1] / q0_j * 100.0
+
+        loss_sin = 100.0 - retention_sin
+        loss_ais = 100.0 - retention_ais
+
+        seebeck_effective = vref / max(t0 - tamb_ref, 0.001)
+
+        v_sin = seebeck_effective * dt_sin
+        v_ais = seebeck_effective * dt_ais
+
+        p_elec_sin = v_sin * current
+        p_elec_ais = v_ais * current
+
+        fit_sin = fit_newton(t, t_sin, tamb)
+        fit_ais = fit_newton(t, t_ais, tamb)
+
+        p_loss_sin = calculate_loss_power(t, q_sin_j)
+        p_loss_ais = calculate_loss_power(t, q_ais_j)
+
+        coeff_loss_sin = 0.0
+        coeff_loss_ais = 0.0
+
+        if q_sin_j[-1] > 0:
+            coeff_loss_sin = p_loss_sin[-1] * 60.0 / q_sin_j[-1]
+
+        if q_ais_j[-1] > 0:
+            coeff_loss_ais = p_loss_ais[-1] * 60.0 / q_ais_j[-1]
+
+        reduction_k = None
+
+        if fit_sin and fit_ais and fit_sin["k"] > 0:
+            reduction_k = (fit_sin["k"] - fit_ais["k"]) / fit_sin["k"] * 100.0
+
+        retention_gain = retention_ais - retention_sin
+
+        return {
+            "params": params,
+            "t": t,
+            "tamb": tamb,
+            "t_sin": t_sin,
+            "t_ais": t_ais,
+            "dt_sin": dt_sin,
+            "dt_ais": dt_ais,
+            "q_sin_j": q_sin_j,
+            "q_ais_j": q_ais_j,
+            "q_sin_wh": q_sin_wh,
+            "q_ais_wh": q_ais_wh,
+            "q0_j": q0_j,
+            "q0_wh": q0_wh,
+            "retention_sin": retention_sin,
+            "retention_ais": retention_ais,
+            "loss_sin": loss_sin,
+            "loss_ais": loss_ais,
+            "seebeck": seebeck_effective,
+            "v_sin": v_sin,
+            "v_ais": v_ais,
+            "p_elec_sin": p_elec_sin,
+            "p_elec_ais": p_elec_ais,
+            "fit_sin": fit_sin,
+            "fit_ais": fit_ais,
+            "p_loss_sin": p_loss_sin,
+            "p_loss_ais": p_loss_ais,
+            "coeff_loss_sin": coeff_loss_sin,
+            "coeff_loss_ais": coeff_loss_ais,
+            "reduction_k": reduction_k,
+            "retention_gain": retention_gain,
+        }
+
+    # ======================================================
+    # ACTUALIZAR UI
+    # ======================================================
+
+    def update_kpis(self):
+        r = self.result
+
+        self.kpis["temps"].update(
+            f'{r["t_sin"][-1]:.1f} / {r["t_ais"][-1]:.1f} °C',
+            f'Ambiente: {r["tamb"][-1]:.1f} °C',
+        )
+
+        self.kpis["energia"].update(
+            f'{r["q_ais_j"][-1] / 1000:.2f} kJ',
+            f'{r["q_ais_wh"][-1]:.3f} Wh con plastoform',
+        )
+
+        self.kpis["voltaje"].update(
+            f'{r["v_ais"][-1]:.3f} V',
+            f'S efectivo: {r["seebeck"]:.5f} V/°C',
+        )
+
+        if r["fit_ais"]:
+            self.kpis["k"].update(
+                f'{r["fit_ais"]["k"]:.5f} min⁻¹',
+                f'R² = {r["fit_ais"]["r2"]:.4f}',
+            )
+        else:
+            self.kpis["k"].update(
+                "Calculando",
+                "Se necesitan 4 lecturas calientes válidas",
+            )
+
+        self.kpis["retencion"].update(
+            f'{r["retention_ais"]:.1f} %',
+            f'Ganancia: {r["retention_gain"]:.1f} puntos',
+        )
+
+    def update_report(self):
+        r = self.result
+
+        fit_sin_text = "Calculando"
+        fit_ais_text = "Calculando"
+        reduction_text = "Calculando"
+
+        if r["fit_sin"]:
+            fit_sin_text = (
+                f'{r["fit_sin"]["k"]:.6f} min⁻¹ '
+                f'(R²={r["fit_sin"]["r2"]:.4f})'
+            )
+
+        if r["fit_ais"]:
+            fit_ais_text = (
+                f'{r["fit_ais"]["k"]:.6f} min⁻¹ '
+                f'(R²={r["fit_ais"]["r2"]:.4f})'
+            )
+
+        if r["reduction_k"] is not None:
+            reduction_text = f'{r["reduction_k"]:.2f} %'
+
+        text = f"""
+LECTURA ACTUAL
+
+Tiempo:
+{r["t"][-1]:.2f} min
+
+Temperatura ambiente:
+{r["tamb"][-1]:.2f} °C
+
+Batería 1 sin plastoform:
+{r["t_sin"][-1]:.2f} °C
+
+Batería 2 con plastoform:
+{r["t_ais"][-1]:.2f} °C
+
+
+ENERGÍA TÉRMICA
+
+Q inicial teórica:
+{r["q0_j"]:.2f} J
+{r["q0_wh"]:.3f} Wh
+
+Q sin plastoform:
+{r["q_sin_j"][-1]:.2f} J
+{r["q_sin_wh"][-1]:.3f} Wh
+
+Q con plastoform:
+{r["q_ais_j"][-1]:.2f} J
+{r["q_ais_wh"][-1]:.3f} Wh
+
+
+RETENCIÓN Y PÉRDIDA
+
+Retención sin plastoform:
+{r["retention_sin"]:.2f} %
+
+Retención con plastoform:
+{r["retention_ais"]:.2f} %
+
+Pérdida sin plastoform:
+{r["loss_sin"]:.2f} %
+
+Pérdida con plastoform:
+{r["loss_ais"]:.2f} %
+
+Ganancia por aislamiento:
+{r["retention_gain"]:.2f} puntos porcentuales
+
+
+EFECTO SEEBECK
+
+S efectivo:
+{r["seebeck"]:.6f} V/°C
+
+Voltaje estimado sin plastoform:
+{r["v_sin"][-1]:.4f} V
+
+Voltaje estimado con plastoform:
+{r["v_ais"][-1]:.4f} V
+
+Corriente usada:
+{r["params"]["current"]:.6f} A
+
+Potencia eléctrica sin plastoform:
+{r["p_elec_sin"][-1]:.6f} W
+
+Potencia eléctrica con plastoform:
+{r["p_elec_ais"][-1]:.6f} W
+
+
+PÉRDIDA TÉRMICA
+
+Potencia térmica perdida sin plastoform:
+{r["p_loss_sin"][-1]:.4f} W
+
+Potencia térmica perdida con plastoform:
+{r["p_loss_ais"][-1]:.4f} W
+
+Coef. pérdida energética sin plastoform:
+{r["coeff_loss_sin"]:.6f} min⁻¹
+
+Coef. pérdida energética con plastoform:
+{r["coeff_loss_ais"]:.6f} min⁻¹
+
+
+LEY DE ENFRIAMIENTO DE NEWTON
+
+k sin plastoform:
+{fit_sin_text}
+
+k con plastoform:
+{fit_ais_text}
+
+Reducción de k por plastoform:
+{reduction_text}
+
+
+DATOS FIJOS DEL PROTOTIPO
+
+Masa arena:
+{r["params"]["mass"]:.3f} kg
+
+Calor específico:
+{r["params"]["c"]:.1f} J/(kg·°C)
+
+Caja interna:
+{LARGO_CM:.1f} cm × {ANCHO_CM:.1f} cm × {ALTO_CM:.1f} cm
+
+Volumen interno:
+{VOLUMEN_INTERNO_CM3:.1f} cm³
+
+Volumen arena:
+{VOLUMEN_ARENA_CM3:.1f} cm³
+
+Altura arena:
+{ALTURA_ARENA_CM:.2f} cm
+
+Aire superior:
+{ESPACIO_AIRE_CM:.2f} cm
+
+Madera triplay:
+{ESPESOR_MADERA_CM:.1f} cm
+
+Plastoform lateral:
+{ESPESOR_PLASTOFORM_CM:.1f} cm
+
+
+INTERPRETACIÓN
+
+La batería con plastoform debe presentar menor constante de
+enfriamiento k y mayor retención térmica.
+
+El voltaje se estima usando:
+
+V_TEG = S · (T_caliente - T_fria)
+
+Aquí se toma T_caliente como la temperatura interna de la batería
+y T_fria como la temperatura ambiente medida por el ESP32.
+"""
+
+        self.report_box.delete("1.0", "end")
+        self.report_box.insert("1.0", text.strip())
+
+    def write_initial_report(self):
+        text = f"""
+Esperando línea DATA del ESP32.
+
+El Arduino debe enviar:
+
+DATA,23.7,22.7,22.4
+
+Orden:
+DATA,ambiente,bateria1,bateria2
+
+
+Pasos:
+
+1. Sube el .ino corregido al ESP32.
+2. Cierra el Monitor Serial de Arduino.
+3. Ejecuta este Python.
+4. Selecciona COM3.
+5. Usa 115200 baudios.
+6. Presiona Conectar ESP32.
+
+
+Datos fijos cargados:
+
+m = {MASS_KG:.3f} kg
+c = {SPECIFIC_HEAT_J_KG_C:.1f} J/(kg·°C)
+T0 = {T0_C:.1f} °C
+Tamb ref = {TAMB_REF_C:.1f} °C
+V experimental ref = {VOLTAJE_EXPERIMENTAL_REF:.3f} V
+"""
+
+        self.report_box.delete("1.0", "end")
+        self.report_box.insert("1.0", text.strip())
+
+    def style_axis(self):
+        self.ax.set_facecolor(COLORS["panel"])
+        self.ax.tick_params(colors=COLORS["muted"])
+        self.ax.xaxis.label.set_color(COLORS["muted"])
+        self.ax.yaxis.label.set_color(COLORS["muted"])
+        self.ax.title.set_color(COLORS["text"])
+
+        for spine in self.ax.spines.values():
+            spine.set_color("#2A3555")
+
+        self.ax.grid(True, alpha=0.22, color="#FFFFFF")
+
+    def update_chart(self):
+        self.ax.clear()
+        self.style_axis()
+
+        if self.result is None:
+            self.ax.set_title("Esperando DATA del ESP32")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("Valor")
+            self.canvas.draw_idle()
+            return
+
+        r = self.result
+        mode = self.chart_mode_var.get()
+        t = r["t"]
+
+        plotted = False
+
+        if mode == "Temperatura":
+            self.ax.plot(t, r["tamb"], "--", color=COLORS["muted"], label="Ambiente")
+            self.ax.plot(t, r["t_sin"], "o-", color=COLORS["orange"], label="Sin plastoform")
+            self.ax.plot(t, r["t_ais"], "o-", color=COLORS["cyan"], label="Con plastoform")
+            plotted = True
+
+            if r["fit_sin"]:
+                self.ax.plot(t, r["fit_sin"]["model"], "-", color=COLORS["red"], label="Modelo sin")
+
+            if r["fit_ais"]:
+                self.ax.plot(t, r["fit_ais"]["model"], "-", color=COLORS["green"], label="Modelo con")
+
+            self.ax.set_title("Temperatura en tiempo real")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("Temperatura [°C]")
+
+        elif mode == "Energía":
+            self.ax.plot(t, r["q_sin_j"] / 1000.0, "o-", color=COLORS["orange"], label="Sin plastoform")
+            self.ax.plot(t, r["q_ais_j"] / 1000.0, "o-", color=COLORS["cyan"], label="Con plastoform")
+            plotted = True
+            self.ax.set_title("Energía térmica almacenada")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("Energía [kJ]")
+
+        elif mode == "Voltaje":
+            self.ax.plot(t, r["v_sin"], "o-", color=COLORS["orange"], label="Sin plastoform")
+            self.ax.plot(t, r["v_ais"], "o-", color=COLORS["cyan"], label="Con plastoform")
+            self.ax.axhline(
+                r["params"]["vref"],
+                color=COLORS["green"],
+                linestyle="--",
+                label="Voltaje ref.",
+            )
+            plotted = True
+            self.ax.set_title("Voltaje TEG estimado")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("Voltaje [V]")
+
+        elif mode == "Pérdida":
+            self.ax.plot(t, r["p_loss_sin"], "o-", color=COLORS["orange"], label="Pérdida sin")
+            self.ax.plot(t, r["p_loss_ais"], "o-", color=COLORS["cyan"], label="Pérdida con")
+            plotted = True
+            self.ax.set_title("Potencia térmica perdida")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("Potencia [W]")
+
+        elif mode == "Newton":
+            if r["fit_sin"]:
+                ratio_sin = (r["t_sin"] - r["fit_sin"]["tamb"]) / (
+                    r["fit_sin"]["t0"] - r["fit_sin"]["tamb"]
+                )
+                mask = ratio_sin > 0
+                self.ax.plot(
+                    t[mask],
+                    np.log(ratio_sin[mask]),
+                    "o",
+                    color=COLORS["orange"],
+                    label="ln ratio sin",
+                )
+                plotted = True
+
+            if r["fit_ais"]:
+                ratio_ais = (r["t_ais"] - r["fit_ais"]["tamb"]) / (
+                    r["fit_ais"]["t0"] - r["fit_ais"]["tamb"]
+                )
+                mask = ratio_ais > 0
+                self.ax.plot(
+                    t[mask],
+                    np.log(ratio_ais[mask]),
+                    "o",
+                    color=COLORS["cyan"],
+                    label="ln ratio con",
+                )
+                plotted = True
+
+            if not plotted:
+                self.ax.text(
+                    0.5,
+                    0.5,
+                    "Se necesitan al menos 4 lecturas válidas",
+                    color=COLORS["text"],
+                    ha="center",
+                    va="center",
+                    transform=self.ax.transAxes,
+                )
+
+            self.ax.set_title("Linealización de Newton")
+            self.ax.set_xlabel("Tiempo [min]")
+            self.ax.set_ylabel("ln((T - Tamb)/(T0 - Tamb))")
+
+        if len(t) == 1:
+            self.ax.set_xlim(max(t[0] - 0.05, 0), t[0] + 0.05)
+        elif len(t) > 1:
+            self.ax.set_xlim(t[0], t[-1] + 0.05)
+
+        if plotted:
+            self.ax.legend(
+                facecolor=COLORS["panel2"],
+                edgecolor="#2A3555",
+                labelcolor=COLORS["text"],
+            )
+
+        self.figure.tight_layout()
+        self.canvas.draw_idle()
+
+    # ======================================================
+    # ACCIONES
+    # ======================================================
+
+    def clear_data(self):
+        self.time_min.clear()
+        self.tamb.clear()
+        self.t_sin.clear()
+        self.t_ais.clear()
+        self.raw_lines.clear()
+
+        self.start_time = time.time() if self.serial_conn and self.serial_conn.is_open else None
+        self.result = None
+
+        for kpi in self.kpis.values():
+            kpi.update("—", "—")
+
+        self.last_line_var.set("Última línea serial: —")
+        self.last_data_var.set("Último DATA válido: —")
+        self.write_initial_report()
+        self.update_chart()
+
+    def export_csv(self):
+        if self.result is None:
+            messagebox.showinfo("Sin datos", "Todavía no hay datos para exportar.")
+            return
+
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("Archivo CSV", "*.csv")],
+            initialfile=f"suncore_datos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+        )
+
+        if not path:
+            return
+
+        r = self.result
+
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+
+            writer.writerow([
+                "tiempo_min",
+                "Tamb_C",
+                "T_sin_plastoform_C",
+                "T_con_plastoform_C",
+                "Q_sin_J",
+                "Q_con_J",
+                "Q_sin_Wh",
+                "Q_con_Wh",
+                "V_sin_V",
+                "V_con_V",
+                "P_elec_sin_W",
+                "P_elec_con_W",
+                "P_loss_sin_W",
+                "P_loss_con_W",
+            ])
+
+            for i in range(len(r["t"])):
+                writer.writerow([
+                    r["t"][i],
+                    r["tamb"][i],
+                    r["t_sin"][i],
+                    r["t_ais"][i],
+                    r["q_sin_j"][i],
+                    r["q_ais_j"][i],
+                    r["q_sin_wh"][i],
+                    r["q_ais_wh"][i],
+                    r["v_sin"][i],
+                    r["v_ais"][i],
+                    r["p_elec_sin"][i],
+                    r["p_elec_ais"][i],
+                    r["p_loss_sin"][i],
+                    r["p_loss_ais"][i],
+                ])
+
+        messagebox.showinfo("Exportado", "Datos exportados correctamente.")
+
+    def save_chart(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("Imagen PNG", "*.png")],
+            initialfile=f"suncore_grafica_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+        )
+
+        if not path:
+            return
+
+        self.figure.savefig(path, dpi=200, facecolor=COLORS["panel"])
+        messagebox.showinfo("Guardado", "Gráfica guardada correctamente.")
+
+    def on_close(self):
+        self.disconnect_serial()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    print("EJECUTANDO SUNCORE PYTHON - VERSION DATA")
+    app = SuncoreApp()
+    app.mainloop()
